@@ -27,6 +27,7 @@
   import { streamerMode, displayHostname } from '$lib/stores/streamer';
   import { hosts } from '$lib/stores/hosts';
   import { lastError } from '$lib/stores/notifications';
+  import { t } from '$lib/i18n';
   import {
     saveHost,
     deleteHost,
@@ -409,8 +410,8 @@
           bind:this={searchInput}
           bind:value={query}
           type="text"
-          placeholder="Search hosts…"
-          aria-label="Search hosts"
+          placeholder={$t('dashboard.search')}
+          aria-label={$t('dashboard.searchHosts')}
           disabled={!searchOpen}
           class="{search} {searchOpen
             ? 'mr-2 w-52 px-3 opacity-100'
@@ -422,8 +423,8 @@
         <button
           type="button"
           class={roundBtn}
-          title={searchOpen ? 'Close search' : 'Search hosts'}
-          aria-label={searchOpen ? 'Close search' : 'Search hosts'}
+          title={searchOpen ? $t('dashboard.closeSearch') : $t('dashboard.searchHosts')}
+          aria-label={searchOpen ? $t('dashboard.closeSearch') : $t('dashboard.searchHosts')}
           aria-expanded={searchOpen}
           onclick={toggleSearch}
         >
@@ -435,8 +436,8 @@
           bind:this={viewButton}
           type="button"
           class="{roundBtn} relative"
-          title="View options"
-          aria-label="View options"
+          title={$t('dashboard.viewOptions')}
+          aria-label={$t('dashboard.viewOptions')}
           aria-haspopup="dialog"
           aria-expanded={viewOpen}
           onclick={() => (viewOpen ? closeView(true) : openView())}
@@ -450,7 +451,7 @@
           <div
             bind:this={viewPanel}
             role="dialog"
-            aria-label="View options"
+            aria-label={$t('dashboard.viewOptions')}
             tabindex="-1"
             class="absolute right-0 top-10 z-20 w-72 space-y-4 rounded-2xl border border-default bg-surface-raised p-4 shadow-soft"
             onfocusout={(e) => {
@@ -467,8 +468,8 @@
                 type="button"
                 role="switch"
                 aria-checked={$dashboardView.groupByTag}
-                aria-label="Group by tag"
-                title="Group by tag (G)"
+                aria-label={$t('dashboard.groupByTag')}
+                title={`${$t('dashboard.groupByTag')} (G)`}
                 onclick={() => dashboardView.toggleGroupByTag()}
                 class="relative h-6 w-11 shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {$dashboardView.groupByTag
                   ? 'bg-accent'
@@ -514,8 +515,8 @@
       <button
         type="button"
         class="{roundBtn} disabled:opacity-60"
-        title="Refresh metrics (R)"
-        aria-label="Refresh metrics"
+        title={`${$t('dashboard.refresh')} (R)`}
+        aria-label={$t('dashboard.refresh')}
         disabled={refreshing}
         onclick={() => refresh()}
       >

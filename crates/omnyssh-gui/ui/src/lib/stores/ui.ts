@@ -79,6 +79,21 @@ function createSidebarCollapsed() {
 
 export const sidebarCollapsed = createSidebarCollapsed();
 
+/** Whether the assistant rail is open (right column). Not persisted: it is a
+ *  per-launch workspace choice, and a remembered-open panel would steal width from
+ *  a terminal on the next start. */
+function createAgentOpen() {
+  const { subscribe, set } = writable<boolean>(false);
+  return {
+    subscribe,
+    set,
+    toggle: () => set(!get(agentOpen)),
+    open: () => set(true)
+  };
+}
+
+export const agentOpen = createAgentOpen();
+
 /** The manual sidebar-collapse chord (tech-gui.md §2): ⌘B / Ctrl+B. Auto-repeat is
  *  ignored so a held chord is a single toggle (not an oscillation + write storm),
  *  Alt-composed variants are left for other bindings, and the global chord never
@@ -116,6 +131,15 @@ export function isStreamerChord(e: KeyboardEvent): boolean {
 }
 
 export const streamerChordLabel = isMac ? '⌘⇧S' : 'Ctrl+Shift+S';
+
+/** The assistant rail chord: ⌘⇧A / Ctrl+Shift+A. Fires regardless of focus, like
+ *  the streamer chord, so the panel opens from anywhere. */
+export function isAgentChord(e: KeyboardEvent): boolean {
+  if (e.repeat || e.altKey || e.isComposing || !e.shiftKey || !(e.metaKey || e.ctrlKey)) return false;
+  return e.key === 'a' || e.key === 'A' || (e.code === 'KeyA' && !/^[a-z]$/i.test(e.key));
+}
+
+export const agentChordLabel = isMac ? '⌘⇧A' : 'Ctrl+Shift+A';
 
 /** A bare-letter dashboard hotkey (mirrors the TUI): no modifier, ignored while typing in
  *  an editable surface so it never eats a keystroke, and while any modal or the command

@@ -37,6 +37,11 @@ vi.mock('$lib/bindings', () => {
       updateAvailable: channel('updateAvailable'),
       keyPassphraseRequired: channel('keyPassphraseRequired'),
       passwordRequired: channel('passwordRequired'),
+      agentDelta: channel('agentDelta'),
+      agentToolCall: channel('agentToolCall'),
+      agentToolResult: channel('agentToolResult'),
+      agentDone: channel('agentDone'),
+      agentError: channel('agentError'),
       error: channel('error')
     }
   };

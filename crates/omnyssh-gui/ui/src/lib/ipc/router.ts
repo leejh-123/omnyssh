@@ -3,6 +3,11 @@
 
 import { get } from 'svelte/store';
 import type {
+  AgentDelta,
+  AgentDone,
+  AgentError,
+  AgentToolCall,
+  AgentToolResult,
   ConnectionStatusDto,
   FilePreview,
   HostDto,
@@ -41,6 +46,7 @@ import {
 } from '$lib/stores/keySetup';
 import { enqueuePassphrase, passphraseQueue } from '$lib/stores/passphrase';
 import { passwordQueue } from '$lib/stores/password';
+import { agentPanels } from '$lib/stores/agent';
 import { offerUpdate } from '$lib/stores/update';
 import type { UpdateAvailable } from '$lib/bindings';
 
@@ -175,6 +181,43 @@ export function applyUpdateAvailable(payload: UpdateAvailable): void {
 
 export function applyError(message: string): void {
   lastError.set(message);
+}
+
+// ---------------------------------------------------------------------------
+// Assistant events. Each is routed to its own tab's panel by the backend session
+// id; a run that finished is idle again.
+// ---------------------------------------------------------------------------
+
+export function applyAgentDelta(payload: AgentDelta): void {
+  agentPanels.delta(payload.sessionId, payload.text);
+}
+
+export function applyAgentToolCall(payload: AgentToolCall): void {
+  agentPanels.toolCall(payload.sessionId, {
+    callId: payload.callId,
+    tool: payload.tool,
+    command: payload.command,
+    needsApproval: payload.needsApproval,
+    blocked: payload.blocked
+  });
+}
+
+export function applyAgentToolResult(payload: AgentToolResult): void {
+  agentPanels.toolResult(payload.sessionId, {
+    callId: payload.callId,
+    ok: payload.ok,
+    output: payload.output,
+    exitCode: payload.exitCode,
+    denied: payload.denied
+  });
+}
+
+export function applyAgentDone(payload: AgentDone): void {
+  agentPanels.done(payload.sessionId);
+}
+
+export function applyAgentError(payload: AgentError): void {
+  agentPanels.fail(payload.sessionId, payload.message);
 }
 
 // An encrypted key the core could not use (tech-gui.md §4.3). Queued per key, so

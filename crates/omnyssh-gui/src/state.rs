@@ -1,13 +1,15 @@
-//! Backend-managed state (tech-gui.md §3.4). Holds the host cache, the
-//! metrics/status poller, the PTY manager (with the raw-byte tap, §3.6), the
+//! Backend-managed state (tech-gui.md 搂3.4). Holds the host cache, the
+//! metrics/status poller, the PTY manager (with the raw-byte tap, 搂3.6), the
 //! per-session terminal channels, and the session registry that maps public ids to
 //! the core's inner handles. The shared engine channel feeds the bridge.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
+use omnyssh_core::ai::engine::Decision;
+use omnyssh_core::ai::message::ChatMessage;
 use omnyssh_core::event::{CoreEvent, SessionId, TransferId};
 use omnyssh_core::ssh::client::Host;
 use omnyssh_core::ssh::pool::PollManager;
@@ -15,29 +17,31 @@ use omnyssh_core::ssh::pty::PtyManager;
 use omnyssh_core::ssh::sftp::{SftpCommand, SftpManager};
 use omnyssh_core::ssh::tunnel::TunnelManager;
 use tauri::ipc::Channel;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::dto::{HostDto, TerminalBytes, TunnelStatusDto};
 
 /// Metric poll cadence. Mirrors the TUI's fixed interval; a configurable refresh
-/// interval lands with settings in Stage 4.3 (tech-gui.md §4.3).
+/// interval lands with settings in Stage 4.3 (tech-gui.md 搂4.3).
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Maps frontend-facing **public** session ids to the core's **inner** handles, and
-/// back for terminals (the bridge labels `terminal-exited` by inner PTY id, §3.4).
-/// A single monotonic id space keeps terminal — and, from Stage 3.2, SFTP — ids from
+/// back for terminals (the bridge labels `terminal-exited` by inner PTY id, 搂3.4).
+/// A single monotonic id space keeps terminal 鈥?and, from Stage 3.2, SFTP 鈥?ids from
 /// ever colliding in the frontend.
 #[derive(Default)]
 pub struct SessionRegistry {
     next: SessionId,
     pty_by_public: HashMap<SessionId, SessionId>,
     public_by_pty: HashMap<SessionId, SessionId>,
+    /// The host a terminal session belongs to 鈥?what the agent panel is bound to.
+    host_by_public: HashMap<SessionId, String>,
 }
 
 impl SessionRegistry {
-    /// Allocate a fresh public id from the shared monotonic space (§3.4). SFTP
-    /// sessions use this directly — they are keyed by their public id, with no inner
-    /// mapping — so terminal and SFTP ids can never collide in the frontend.
+    /// Allocate a fresh public id from the shared monotonic space (搂3.4). SFTP
+    /// sessions use this directly 鈥?they are keyed by their public id, with no inner
+    /// mapping 鈥?so terminal and SFTP ids can never collide in the frontend.
     pub fn allocate(&mut self) -> SessionId {
         self.next += 1;
         self.next
@@ -51,13 +55,24 @@ impl SessionRegistry {
         public
     }
 
-    /// The PTY inner id for a public id (command → core), if the session is live.
+    /// Record which host a terminal belongs to (set right after registration).
+    pub fn set_host(&mut self, public: SessionId, host: &str) {
+        self.host_by_public.insert(public, host.to_string());
+    }
+
+    /// The host name behind a public terminal id, if the session is live.
+    pub fn host_of(&self, public: SessionId) -> Option<String> {
+        self.host_by_public.get(&public).cloned()
+    }
+
+    /// The PTY inner id for a public id (command 鈫?core), if the session is live.
     pub fn pty_inner(&self, public: SessionId) -> Option<SessionId> {
         self.pty_by_public.get(&public).copied()
     }
 
     /// Drop a terminal by public id (user-initiated close), returning its inner id.
     pub fn remove_by_public(&mut self, public: SessionId) -> Option<SessionId> {
+        self.host_by_public.remove(&public);
         let inner = self.pty_by_public.remove(&public)?;
         self.public_by_pty.remove(&inner);
         Some(inner)
@@ -67,8 +82,27 @@ impl SessionRegistry {
     pub fn remove_by_pty(&mut self, inner: SessionId) -> Option<SessionId> {
         let public = self.public_by_pty.remove(&inner)?;
         self.pty_by_public.remove(&public);
+        self.host_by_public.remove(&public);
         Some(public)
     }
+}
+
+/// The agent's in-flight state: one run per terminal, the confirmation waiters, the
+/// per-session conversation, and the commands the user allowed for the rest of the
+/// session ("Allow for this host").
+#[derive(Default)]
+pub struct AgentRuntime {
+    next_run: u64,
+    /// Terminals with a turn in flight 鈫?its run id (one turn at a time per tab).
+    running: HashMap<SessionId, u64>,
+    /// Cancel flags by run id.
+    cancels: HashMap<u64, watch::Sender<bool>>,
+    /// Confirmation waiters by the model's tool-call id.
+    approvals: HashMap<String, oneshot::Sender<Decision>>,
+    /// Conversation per terminal session.
+    history: HashMap<SessionId, Vec<ChatMessage>>,
+    /// Commands the user chose to allow for the rest of the session.
+    allowed: HashMap<SessionId, HashSet<String>>,
 }
 
 pub struct GuiState {
@@ -76,27 +110,32 @@ pub struct GuiState {
     hosts: RwLock<Vec<Host>>,
     /// Metrics/status/discovery poller; replaced on reload, dropped on exit.
     poll: Mutex<Option<PollManager>>,
-    /// All terminal sessions; constructed with the raw-byte tap (§3.6).
+    /// All terminal sessions; constructed with the raw-byte tap (搂3.6).
     pty: Mutex<PtyManager>,
     /// Terminal output routing: PTY inner id -> that tab's frontend channel.
     term_channels: Mutex<HashMap<SessionId, Channel<TerminalBytes>>>,
-    /// One SFTP manager per tab, keyed by its public session id (§3.4).
+    /// One SFTP manager per tab, keyed by its public session id (搂3.4).
     sftp: Mutex<HashMap<SessionId, SftpManager>>,
-    /// SFTP progress routing: GUI-allocated transfer id -> owning session (§3.4).
+    /// SFTP progress routing: GUI-allocated transfer id -> owning session (搂3.4).
     transfer_owner: Mutex<HashMap<TransferId, SessionId>>,
-    /// Monotonic source for GUI-allocated transfer ids (§3.4).
+    /// Monotonic source for GUI-allocated transfer ids (搂3.4).
     next_transfer_id: AtomicU64,
     /// One-shot latch so the startup update check fires once, on the frontend's first
-    /// `reload_hosts` — i.e. only after its event bridge is listening (§3.4).
+    /// `reload_hosts` 鈥?i.e. only after its event bridge is listening (搂3.4).
     update_check_started: AtomicBool,
     /// The host with a key-setup in flight, if any. One run at a time, mirroring the
-    /// TUI's single-popup model — a second run would race a second `hosts.toml` write
-    /// and clobber the progress panel (§4.2).
+    /// TUI's single-popup model 鈥?a second run would race a second `hosts.toml` write
+    /// and clobber the progress panel (搂4.2).
     key_setup: Mutex<Option<String>>,
     /// Public id <-> inner handle mapping for all sessions.
     sessions: Mutex<SessionRegistry>,
+    /// Live per-session copies of the raw PTY stream, so the agent can watch a
+    /// command's output without stealing the bytes the terminal tab receives.
+    terminal_taps: Mutex<HashMap<SessionId, Vec<mpsc::UnboundedSender<Vec<u8>>>>>,
+    /// The agent panel's runs, approvals and per-session conversations.
+    agent: Mutex<AgentRuntime>,
     /// Every host's port-forwarding tunnel. Unlike the pollers it is never rebuilt on
-    /// reload — that would drop live tunnels on each save — only reconciled.
+    /// reload 鈥?that would drop live tunnels on each save 鈥?only reconciled.
     tunnels: Mutex<TunnelManager>,
     /// One-shot latch so tunnels autostart once, on the first successful host load.
     tunnels_autostarted: AtomicBool,
@@ -120,6 +159,8 @@ impl GuiState {
             update_check_started: AtomicBool::new(false),
             key_setup: Mutex::new(None),
             sessions: Mutex::new(SessionRegistry::default()),
+            terminal_taps: Mutex::new(HashMap::new()),
+            agent: Mutex::new(AgentRuntime::default()),
             tunnels: Mutex::new(TunnelManager::new(engine_tx.clone())),
             tunnels_autostarted: AtomicBool::new(false),
             tunnel_statuses: Mutex::new(HashMap::new()),
@@ -133,8 +174,8 @@ impl GuiState {
     }
 
     /// Clone the shared engine sender for a command that drives the core directly and
-    /// reports via `CoreEvent` on the bridge — key setup (§4.2) and the startup update
-    /// check (§4.3). Same channel the pollers and PTY sessions use (§3.4).
+    /// reports via `CoreEvent` on the bridge 鈥?key setup (搂4.2) and the startup update
+    /// check (搂4.3). Same channel the pollers and PTY sessions use (搂3.4).
     pub fn engine_sender(&self) -> mpsc::Sender<CoreEvent> {
         self.engine_tx.clone()
     }
@@ -161,7 +202,7 @@ impl GuiState {
     }
 
     /// Clone one host record for a backend-only connect (SFTP `connect` needs the full
-    /// `Host`, secrets included; they stay backend-side, §3.4).
+    /// `Host`, secrets included; they stay backend-side, 搂3.4).
     pub fn host_by_name(&self, name: &str) -> Option<Host> {
         self.hosts
             .read()
@@ -171,8 +212,8 @@ impl GuiState {
             .cloned()
     }
 
-    /// Trigger an immediate metric poll of every host (tech-gui.md §4.2). A no-op if
-    /// the pollers have not started yet. Non-blocking — it only nudges the poller tasks.
+    /// Trigger an immediate metric poll of every host (tech-gui.md 搂4.2). A no-op if
+    /// the pollers have not started yet. Non-blocking 鈥?it only nudges the poller tasks.
     pub fn refresh_metrics(&self) {
         if let Some(poll) = self.poll.lock().expect("poll lock poisoned").as_ref() {
             poll.refresh_all();
@@ -181,7 +222,7 @@ impl GuiState {
 
     /// Reserve the single key-setup slot for `host`. `Ok` starts the run; `Err` names the
     /// host already running one, so a concurrent start is rejected instead of racing a
-    /// second `hosts.toml` write and clobbering the progress panel (§4.2). Paired with
+    /// second `hosts.toml` write and clobbering the progress panel (搂4.2). Paired with
     /// `end_key_setup`, called on every terminal outcome of the run.
     pub fn try_begin_key_setup(&self, host: &str) -> Result<(), String> {
         let mut slot = self.key_setup.lock().expect("key_setup lock poisoned");
@@ -199,7 +240,7 @@ impl GuiState {
 
     /// Claim the one-shot startup update check: `true` exactly once, on the first call.
     /// Driven from `reload_hosts` so the check runs only after the frontend's event
-    /// bridge is listening, never dropping `update-available` on a listener race (§3.4).
+    /// bridge is listening, never dropping `update-available` on a listener race (搂3.4).
     pub fn claim_update_check(&self) -> bool {
         self.update_check_started
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -207,7 +248,7 @@ impl GuiState {
     }
 
     /// Start (or restart) the pollers for the cached hosts. Must run inside the
-    /// Tauri async runtime — `PollManager::start` spawns tokio tasks (§3.4).
+    /// Tauri async runtime 鈥?`PollManager::start` spawns tokio tasks (搂3.4).
     pub fn restart_pollers(&self) {
         let hosts = self.hosts.read().expect("hosts lock poisoned").clone();
         let mut poll = self.poll.lock().expect("poll lock poisoned");
@@ -221,8 +262,7 @@ impl GuiState {
         ));
     }
 
-    /// Start (or restart) `name`'s tunnel. Must run inside the Tauri async runtime —
-    /// the tunnel is a tokio task.
+    /// Start (or restart) `name`'s tunnel. Must run inside the Tauri async runtime 鈥?    /// the tunnel is a tokio task.
     pub fn start_tunnel(&self, name: &str) -> Result<(), String> {
         let host = self
             .host_by_name(name)
@@ -255,9 +295,9 @@ impl GuiState {
             .sync(&hosts);
     }
 
-    /// Start every tunnel marked to start on launch — once, on the first call that
+    /// Start every tunnel marked to start on launch 鈥?once, on the first call that
     /// finds hosts loaded. Driven from `reload_hosts`, so the statuses reach a
-    /// frontend that is already listening (§3.4).
+    /// frontend that is already listening (搂3.4).
     pub fn autostart_tunnels(&self) {
         if self
             .tunnels_autostarted
@@ -293,8 +333,8 @@ impl GuiState {
         emit();
     }
 
-    /// `emit` the last status of every tunnel of a host still in the list — the
-    /// frontend's store is empty after a reload (§3.4). A status left by a host
+    /// `emit` the last status of every tunnel of a host still in the list 鈥?the
+    /// frontend's store is empty after a reload (搂3.4). A status left by a host
     /// that is gone is dropped here.
     pub fn replay_tunnel_statuses(&self, mut emit: impl FnMut(&str, &TunnelStatusDto)) {
         let names: Vec<String> = self
@@ -317,7 +357,7 @@ impl GuiState {
     /// Open a terminal for `host_name`, wiring its raw-output `channel`, and return
     /// the public session id. The session task starts here but cannot emit output
     /// until it connects, so registering the channel right after `open` beats the
-    /// first byte (§3.4). Locks are taken un-nested to stay deadlock-free.
+    /// first byte (搂3.4). Locks are taken un-nested to stay deadlock-free.
     pub fn open_terminal(
         &self,
         host_name: &str,
@@ -343,11 +383,201 @@ impl GuiState {
             .lock()
             .expect("term_channels lock poisoned")
             .insert(inner, channel);
-        Ok(self
-            .sessions
+        let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
+        let public = sessions.register_terminal(inner);
+        sessions.set_host(public, host_name);
+        Ok(public)
+    }
+
+    /// The PTY inner id behind a public terminal id, for the agent's shell bridge.
+    pub fn inner_of(&self, public: SessionId) -> Option<SessionId> {
+        self.sessions
             .lock()
             .expect("sessions lock poisoned")
-            .register_terminal(inner))
+            .pty_inner(public)
+    }
+
+    /// The host a terminal is connected to (the agent's binding).
+    pub fn session_host(&self, public: SessionId) -> Option<String> {
+        self.sessions
+            .lock()
+            .expect("sessions lock poisoned")
+            .host_of(public)
+    }
+
+    /// Write bytes straight to a PTY session by its inner id (the agent's channel).
+    /// Unknown ids are a no-op, like `write_terminal`.
+    pub fn write_inner(&self, inner: SessionId, data: &[u8]) {
+        let _ = self
+            .pty
+            .lock()
+            .expect("pty lock poisoned")
+            .write(inner, data);
+    }
+
+    /// The last `max_lines` of a session's rendered screen, for the agent's context
+    /// and its `terminal_snapshot` tool.
+    pub fn snapshot_screen(&self, inner: SessionId, max_lines: usize) -> String {
+        let parser = self
+            .pty
+            .lock()
+            .expect("pty lock poisoned")
+            .parser_for(inner);
+        let Some(parser) = parser else {
+            return String::new();
+        };
+        let contents = parser
+            .lock()
+            .expect("parser lock poisoned")
+            .screen()
+            .contents();
+        let lines: Vec<&str> = contents.lines().collect();
+        let start = lines.len().saturating_sub(max_lines);
+        lines[start..].join("\n").trim_end().to_string()
+    }
+
+    /// Subscribe to a session's raw output. The bytes still flow to the tab; the tap
+    /// is an extra copy, so a command the agent runs is visible to the user too.
+    /// Unbounded on purpose: a dropped chunk could contain the end marker and turn a
+    /// finished command into a timeout.
+    pub fn tap_terminal_output(&self, inner: SessionId) -> mpsc::UnboundedReceiver<Vec<u8>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.terminal_taps
+            .lock()
+            .expect("terminal_taps lock poisoned")
+            .entry(inner)
+            .or_default()
+            .push(tx);
+        rx
+    }
+
+    /// Drop every tap for a session that closed.
+    fn clear_taps(&self, inner: SessionId) {
+        self.terminal_taps
+            .lock()
+            .expect("terminal_taps lock poisoned")
+            .remove(&inner);
+    }
+
+    // -----------------------------------------------------------------------
+    // Agent runtime
+    // -----------------------------------------------------------------------
+
+    /// Claim a turn for `session`: errors when one is already running, and hands back
+    /// the run id plus the cancel receiver the task waits on.
+    pub fn begin_agent_run(
+        &self,
+        session: SessionId,
+    ) -> Result<(u64, watch::Receiver<bool>), String> {
+        let mut agent = self.agent.lock().expect("agent lock poisoned");
+        if let Some(run) = agent.running.get(&session) {
+            return Err(format!(
+                "the assistant is already answering in this tab (run {run})"
+            ));
+        }
+        agent.next_run += 1;
+        let run = agent.next_run;
+        agent.running.insert(session, run);
+        let (tx, rx) = watch::channel(false);
+        agent.cancels.insert(run, tx);
+        Ok((run, rx))
+    }
+
+    /// Release a turn (any outcome): the tab can be asked again.
+    pub fn end_agent_run(&self, session: SessionId, run: u64) {
+        let mut agent = self.agent.lock().expect("agent lock poisoned");
+        if agent.running.get(&session) == Some(&run) {
+            agent.running.remove(&session);
+        }
+        agent.cancels.remove(&run);
+        agent.approvals.retain(|_, sender| !sender.is_closed());
+    }
+
+    /// Ask a run to stop. `false` when it already finished.
+    pub fn cancel_agent_run(&self, run: u64) -> bool {
+        match self
+            .agent
+            .lock()
+            .expect("agent lock poisoned")
+            .cancels
+            .get(&run)
+        {
+            Some(tx) => tx.send(true).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Register a confirmation waiter for one tool-call id.
+    pub fn register_approval(&self, call_id: String) -> oneshot::Receiver<Decision> {
+        let (tx, rx) = oneshot::channel();
+        self.agent
+            .lock()
+            .expect("agent lock poisoned")
+            .approvals
+            .insert(call_id, tx);
+        rx
+    }
+
+    /// Answer a pending confirmation. `false` when it is no longer waiting (the run
+    /// was cancelled or timed out).
+    pub fn resolve_approval(&self, call_id: &str, decision: Decision) -> bool {
+        match self
+            .agent
+            .lock()
+            .expect("agent lock poisoned")
+            .approvals
+            .remove(call_id)
+        {
+            Some(sender) => sender.send(decision).is_ok(),
+            None => false,
+        }
+    }
+
+    /// The conversation so far for a terminal.
+    pub fn agent_history(&self, session: SessionId) -> Vec<ChatMessage> {
+        self.agent
+            .lock()
+            .expect("agent lock poisoned")
+            .history
+            .get(&session)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_agent_history(&self, session: SessionId, history: Vec<ChatMessage>) {
+        self.agent
+            .lock()
+            .expect("agent lock poisoned")
+            .history
+            .insert(session, history);
+    }
+
+    pub fn clear_agent_history(&self, session: SessionId) {
+        self.agent
+            .lock()
+            .expect("agent lock poisoned")
+            .history
+            .remove(&session);
+    }
+
+    /// Remember a command the user allowed for the rest of the session.
+    pub fn remember_agent_command(&self, session: SessionId, command: &str) {
+        self.agent
+            .lock()
+            .expect("agent lock poisoned")
+            .allowed
+            .entry(session)
+            .or_default()
+            .insert(command.trim().to_string());
+    }
+
+    pub fn agent_command_allowed(&self, session: SessionId, command: &str) -> bool {
+        self.agent
+            .lock()
+            .expect("agent lock poisoned")
+            .allowed
+            .get(&session)
+            .is_some_and(|set| set.contains(command.trim()))
     }
 
     /// Resolve a public id to its live PTY inner id and run `f` on the manager. The
@@ -381,7 +611,7 @@ impl GuiState {
 
     /// User-initiated close: tear down the core session and drop its routing state,
     /// so the task's later `PtyExited` finds no mapping and emits no `terminal-exited`
-    /// (the frontend already tore the tab down, §3.4).
+    /// (the frontend already tore the tab down, 搂3.4).
     pub fn close_terminal(&self, public: SessionId) {
         let inner = self
             .sessions
@@ -394,13 +624,32 @@ impl GuiState {
                 .lock()
                 .expect("term_channels lock poisoned")
                 .remove(&inner);
+            self.clear_taps(inner);
         }
+        self.agent
+            .lock()
+            .expect("agent lock poisoned")
+            .allowed
+            .remove(&public);
     }
 
-    /// Route a raw PTY chunk (keyed by inner id) into its tab's channel. Called by
-    /// the raw-output forwarder; unknown/closed ids are dropped (§3.6). `true` when a
-    /// tab took it.
+    /// Route a raw PTY chunk (keyed by inner id) into its tab's channel and every
+    /// agent tap. Called by the raw-output forwarder; unknown/closed ids are dropped
+    /// (搂3.6). `true` when a tab took it.
     pub fn send_terminal_output(&self, inner: SessionId, bytes: Vec<u8>) -> bool {
+        // Fan out to the agent first: cheap clones, dead receivers pruned.
+        let mut taps = self
+            .terminal_taps
+            .lock()
+            .expect("terminal_taps lock poisoned");
+        if let Some(list) = taps.get_mut(&inner) {
+            list.retain(|tx| tx.send(bytes.clone()).is_ok());
+            if list.is_empty() {
+                taps.remove(&inner);
+            }
+        }
+        drop(taps);
+
         let channel = self
             .term_channels
             .lock()
@@ -412,8 +661,8 @@ impl GuiState {
 
     /// Remote-side exit: map the inner id to its public id and drop all routing
     /// state. Returns the public id to emit `terminal-exited` for, or `None` if the
-    /// user already closed it (§3.4). The ended task never prunes its own
-    /// `PtyManager` slot, so — like the TUI's `PtyExited` handler — we `close` it
+    /// user already closed it (搂3.4). The ended task never prunes its own
+    /// `PtyManager` slot, so 鈥?like the TUI's `PtyExited` handler 鈥?we `close` it
     /// here (a no-op control send to a dead task) to avoid leaking the session Vec
     /// entry on every remote exit or failed connect.
     pub fn terminal_exited(&self, inner: SessionId) -> Option<SessionId> {
@@ -427,10 +676,11 @@ impl GuiState {
             .lock()
             .expect("term_channels lock poisoned")
             .remove(&inner);
+        self.clear_taps(inner);
         public
     }
 
-    /// Store a freshly connected SFTP manager under a new public session id (§3.4).
+    /// Store a freshly connected SFTP manager under a new public session id (搂3.4).
     /// The id comes from the shared registry so it never collides with a terminal id.
     pub fn register_sftp(&self, manager: SftpManager) -> SessionId {
         let id = self
@@ -446,7 +696,7 @@ impl GuiState {
     }
 
     /// Enqueue a command to a live SFTP session. Unknown/closed ids are a no-op
-    /// (fire-and-forget, mirroring the core's own model, §3.4).
+    /// (fire-and-forget, mirroring the core's own model, 搂3.4).
     pub fn send_sftp(&self, session_id: SessionId, cmd: SftpCommand) {
         if let Some(manager) = self
             .sftp
@@ -471,7 +721,7 @@ impl GuiState {
     }
 
     /// Allocate a transfer id owned by `session_id`, so its `FileTransferProgress`
-    /// events route back to the right tab via `transfer_owner` (§3.4).
+    /// events route back to the right tab via `transfer_owner` (搂3.4).
     pub fn next_transfer(&self, session_id: SessionId) -> TransferId {
         let id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed) + 1;
         self.transfer_owner
@@ -481,7 +731,7 @@ impl GuiState {
         id
     }
 
-    /// The session that owns a transfer id, for progress routing (§3.4/§4.1).
+    /// The session that owns a transfer id, for progress routing (搂3.4/搂4.1).
     pub fn transfer_session(&self, transfer_id: TransferId) -> Option<SessionId> {
         self.transfer_owner
             .lock()
@@ -491,7 +741,7 @@ impl GuiState {
     }
 
     /// User-initiated SFTP close: drop the manager (its transfer cancelled, a graceful
-    /// `Disconnect` to its task) and prune this session's transfer-owner entries (§3.4).
+    /// `Disconnect` to its task) and prune this session's transfer-owner entries (搂3.4).
     pub fn close_sftp(&self, session_id: SessionId) {
         if let Some(manager) = self
             .sftp
@@ -524,7 +774,7 @@ mod tests {
     #[test]
     fn distinct_inner_ids_get_distinct_public_ids() {
         // Two PTY sessions that (hypothetically) reused an inner id space still map
-        // to unique public ids — the frontend never sees a collision (§3.4).
+        // to unique public ids 鈥?the frontend never sees a collision (搂3.4).
         let mut reg = SessionRegistry::default();
         let first = reg.register_terminal(1);
         let second = reg.register_terminal(1);
@@ -574,13 +824,13 @@ mod tests {
     #[test]
     fn sftp_and_terminal_ids_share_one_monotonic_space() {
         // An SFTP `allocate` and a terminal `register` draw from the same counter, so
-        // the frontend never sees a terminal id collide with an SFTP id (§3.4).
+        // the frontend never sees a terminal id collide with an SFTP id (搂3.4).
         let mut reg = SessionRegistry::default();
         let term = reg.register_terminal(1);
         let sftp = reg.allocate();
         let term2 = reg.register_terminal(1);
         assert_eq!((term, sftp, term2), (1, 2, 3));
-        // The SFTP id has no inner PTY mapping — it is keyed by its public id directly.
+        // The SFTP id has no inner PTY mapping 鈥?it is keyed by its public id directly.
         assert_eq!(reg.pty_inner(sftp), None);
     }
 
@@ -622,7 +872,7 @@ mod tests {
             ..Host::default()
         }]);
 
-        // A no-op output channel is enough — this asserts lifecycle, not bytes.
+        // A no-op output channel is enough 鈥?this asserts lifecycle, not bytes.
         let channel = Channel::new(|_| Ok(()));
         let public = state.open_terminal("h", 80, 24, channel).unwrap();
         let inner = state
@@ -636,14 +886,14 @@ mod tests {
         assert!(state.pty.lock().unwrap().parser_for(inner).is_some());
 
         assert_eq!(state.terminal_exited(inner), Some(public));
-        // Pruned — no leaked PtyManager.sessions entry.
+        // Pruned 鈥?no leaked PtyManager.sessions entry.
         assert!(state.pty.lock().unwrap().parser_for(inner).is_none());
     }
 
     #[test]
     fn key_setup_runs_one_at_a_time() {
         // A second start while one is in flight is rejected (no racing hosts.toml write /
-        // panel clobber); the slot frees on the terminal outcome so a retry succeeds (§4.2).
+        // panel clobber); the slot frees on the terminal outcome so a retry succeeds (搂4.2).
         let (engine_tx, _engine_rx) = mpsc::channel::<CoreEvent>(8);
         let state = GuiState::new(engine_tx, PtyManager::new());
 
@@ -662,8 +912,8 @@ mod tests {
 
     #[test]
     fn update_check_is_claimed_exactly_once() {
-        // The startup update check must fire once (the first reload), never again — so a
-        // later `reload_hosts` (after a host edit) does not re-hit GitHub (§3.4).
+        // The startup update check must fire once (the first reload), never again 鈥?so a
+        // later `reload_hosts` (after a host edit) does not re-hit GitHub (搂3.4).
         let (engine_tx, _engine_rx) = mpsc::channel::<CoreEvent>(8);
         let state = GuiState::new(engine_tx, PtyManager::new());
         assert!(state.claim_update_check());
@@ -761,5 +1011,123 @@ mod tests {
         assert_eq!(replayed.len(), 1);
         assert_eq!(replayed[0].0, "up");
         assert!(matches!(replayed[0].1, TunnelStatusDto::Up));
+    }
+
+    // --- terminal taps (the agent reads the stream the tab also receives) ---
+
+    #[tokio::test]
+    async fn a_tap_receives_every_chunk_the_tab_receives() {
+        let (engine_tx, _engine_rx) = mpsc::channel::<CoreEvent>(8);
+        let (raw_tx, _raw_rx) = mpsc::channel(8);
+        let state = GuiState::new(engine_tx, PtyManager::with_raw_output(raw_tx));
+        state.set_hosts(vec![Host {
+            name: "h".to_string(),
+            ..Host::default()
+        }]);
+        let channel = Channel::new(|_| Ok(()));
+        let public = state.open_terminal("h", 80, 24, channel).unwrap();
+        let inner = state.inner_of(public).expect("registered");
+
+        let mut tap = state.tap_terminal_output(inner);
+        assert!(state.send_terminal_output(inner, b"hello".to_vec()));
+        assert_eq!(tap.try_recv().unwrap(), b"hello".to_vec());
+        // The tab channel still got it too (the tap is a copy, not a steal).
+        assert!(state.send_terminal_output(inner, b"world".to_vec()));
+        assert_eq!(tap.try_recv().unwrap(), b"world".to_vec());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_tap_is_pruned_without_affecting_the_tab() {
+        let (engine_tx, _engine_rx) = mpsc::channel::<CoreEvent>(8);
+        let (raw_tx, _raw_rx) = mpsc::channel(8);
+        let state = GuiState::new(engine_tx, PtyManager::with_raw_output(raw_tx));
+        state.set_hosts(vec![Host {
+            name: "h".to_string(),
+            ..Host::default()
+        }]);
+        let channel = Channel::new(|_| Ok(()));
+        let public = state.open_terminal("h", 80, 24, channel).unwrap();
+        let inner = state.inner_of(public).unwrap();
+
+        let tap = state.tap_terminal_output(inner);
+        drop(tap);
+        // Closing the session also clears any tap that outlived its receiver.
+        state.close_terminal(public);
+        assert!(state.terminal_taps.lock().unwrap().is_empty());
+    }
+
+    // --- agent runtime ---
+
+    fn state_with_host() -> GuiState {
+        let (engine_tx, _engine_rx) = mpsc::channel::<CoreEvent>(8);
+        let state = GuiState::new(engine_tx, PtyManager::new());
+        state.set_hosts(vec![Host {
+            name: "web".to_string(),
+            ..Host::default()
+        }]);
+        state
+    }
+
+    #[test]
+    fn only_one_turn_runs_per_terminal() {
+        let state = state_with_host();
+        let (run, _cancel) = state.begin_agent_run(7).unwrap();
+        let busy = state.begin_agent_run(7).unwrap_err();
+        assert!(busy.contains("already answering"), "{busy}");
+        // A different tab is independent.
+        assert!(state.begin_agent_run(8).is_ok());
+
+        state.end_agent_run(7, run);
+        assert!(state.begin_agent_run(7).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_approval_reaches_its_waiter_exactly_once() {
+        let state = state_with_host();
+        let rx = state.register_approval("call_1".to_string());
+        assert!(state.resolve_approval("call_1", Decision::AllowOnce));
+        assert_eq!(rx.await, Ok(Decision::AllowOnce));
+        // A second answer for the same call finds nothing waiting.
+        assert!(!state.resolve_approval("call_1", Decision::Deny));
+        assert!(!state.resolve_approval("never_seen", Decision::Deny));
+    }
+
+    #[test]
+    fn cancelling_a_run_flips_its_flag() {
+        let state = state_with_host();
+        let (run, cancel) = state.begin_agent_run(1).unwrap();
+        assert!(state.cancel_agent_run(run));
+        assert!(*cancel.borrow());
+        // A finished run cannot be cancelled.
+        state.end_agent_run(1, run);
+        assert!(!state.cancel_agent_run(run));
+    }
+
+    #[test]
+    fn an_allowed_command_is_remembered_per_terminal() {
+        let state = state_with_host();
+        assert!(!state.agent_command_allowed(1, "systemctl restart nginx"));
+        state.remember_agent_command(1, "systemctl restart nginx");
+        assert!(state.agent_command_allowed(1, "systemctl restart nginx"));
+        // Exact match only: a different command still asks.
+        assert!(!state.agent_command_allowed(1, "systemctl stop nginx"));
+        // Other tabs are unaffected.
+        assert!(!state.agent_command_allowed(2, "systemctl restart nginx"));
+    }
+
+    #[tokio::test]
+    async fn the_session_host_is_recorded_and_dropped() {
+        let (engine_tx, _engine_rx) = mpsc::channel::<CoreEvent>(8);
+        let (raw_tx, _raw_rx) = mpsc::channel(8);
+        let state = GuiState::new(engine_tx, PtyManager::with_raw_output(raw_tx));
+        state.set_hosts(vec![Host {
+            name: "web".to_string(),
+            ..Host::default()
+        }]);
+        let channel = Channel::new(|_| Ok(()));
+        let public = state.open_terminal("web", 80, 24, channel).unwrap();
+        assert_eq!(state.session_host(public).as_deref(), Some("web"));
+        state.close_terminal(public);
+        assert_eq!(state.session_host(public), None);
     }
 }

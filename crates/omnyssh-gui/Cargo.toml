@@ -52,6 +52,8 @@ tauri-plugin-single-instance = "2.4"
 # `generate_context!` embeds the `plugins.updater` config and expands to serde_json at
 # runtime; also asserts the wire form of DTOs in tests (e.g. HostDto never carries a password).
 serde_json = "1"
+# Temporary: surfaces Tauri/wry diagnostics on stderr.
+log = "0.4"
 
 # To restore SIGPIPE after a failed `exec` in the AppImage render retry — `std` resets
 # it as part of the child setup it runs in this process and never puts it back — and to

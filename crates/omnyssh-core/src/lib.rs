@@ -5,6 +5,7 @@
 //! this crate and never the other way around: nothing here may depend on
 //! terminal-rendering, input, or CLI crates.
 
+pub mod ai;
 pub mod config;
 pub mod event;
 pub mod ssh;

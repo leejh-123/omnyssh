@@ -15,10 +15,12 @@
     sessionStatusDot,
     type SessionKind
   } from '$lib/stores/sessions';
-  import { sidebarCollapsed } from '$lib/stores/ui';
+  import { sidebarCollapsed, agentOpen, agentChordLabel } from '$lib/stores/ui';
   import { spawnSession, closeSession } from '$lib/stores/navigation';
   import { palette } from '$lib/stores/palette';
   import { support } from '$lib/stores/support';
+  import { lastError } from '$lib/stores/notifications';
+  import { t, type TKey } from '$lib/i18n';
 
   // Action-first spawn (tech-gui.md §2): a spawner opens the host-picker, then creates
   // a session of its kind for the chosen host. A dismissed picker spawns nothing.
@@ -27,16 +29,32 @@
     if (host) spawnSession(kind, host.name);
   }
 
-  type Selector = { kind: 'dashboard' | 'snippets'; label: string; icon: IconName };
-  type Spawner = { kind: SessionKind; label: string; icon: IconName };
+  // The assistant rail is hosted by the active terminal tab (the assistant types
+  // into that shell), matching the Ctrl+Shift+A gate in AppShell: no terminal with
+  // a live PTY means there is nothing to talk to, so show the same hint instead.
+  function toggleAssistant(): void {
+    const active = $activeEntity;
+    const session =
+      active.kind === 'session'
+        ? $sessions.find((s) => s.id === active.id && s.kind === 'terminal')
+        : undefined;
+    if (!session || session.termId == null) {
+      lastError.set($t('agent.needTerminal'));
+      return;
+    }
+    agentOpen.toggle();
+  }
+
+  type Selector = { kind: 'dashboard' | 'snippets'; labelKey: TKey; icon: IconName };
+  type Spawner = { kind: SessionKind; labelKey: TKey; icon: IconName };
 
   const selectors: Selector[] = [
-    { kind: 'dashboard', label: 'Dashboard', icon: 'dashboard' },
-    { kind: 'snippets', label: 'Snippets', icon: 'snippets' }
+    { kind: 'dashboard', labelKey: 'nav.dashboard', icon: 'dashboard' },
+    { kind: 'snippets', labelKey: 'nav.snippets', icon: 'snippets' }
   ];
   const spawners: Spawner[] = [
-    { kind: 'sftp', label: 'SFTP', icon: 'sftp' },
-    { kind: 'terminal', label: 'Terminal', icon: 'terminal' }
+    { kind: 'sftp', labelKey: 'nav.sftp', icon: 'sftp' },
+    { kind: 'terminal', labelKey: 'nav.terminal', icon: 'terminal' }
   ];
 
   const rowBase = 'flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm transition';
@@ -76,13 +94,13 @@
             class="{rowBase} {focusRing} {rowState($activeEntity.kind === sel.kind)} {$sidebarCollapsed
               ? 'justify-center'
               : ''}"
-            title={sel.label}
+            title={$t(sel.labelKey)}
             aria-current={$activeEntity.kind === sel.kind ? 'page' : undefined}
             onclick={() =>
               sel.kind === 'dashboard' ? activeEntity.selectDashboard() : activeEntity.selectSnippets()}
           >
             <Icon name={sel.icon} />
-            {#if !$sidebarCollapsed}<span class="truncate">{sel.label}</span>{/if}
+            {#if !$sidebarCollapsed}<span class="truncate">{$t(sel.labelKey)}</span>{/if}
           </button>
         </li>
       {/each}
@@ -91,11 +109,11 @@
           <button
             type="button"
             class="{rowBase} {focusRing} {rowState(false)} {$sidebarCollapsed ? 'justify-center' : ''}"
-            title={sp.label}
+            title={$t(sp.labelKey)}
             onclick={() => pickAndSpawn(sp.kind)}
           >
             <Icon name={sp.icon} />
-            {#if !$sidebarCollapsed}<span class="truncate">{sp.label}</span>{/if}
+            {#if !$sidebarCollapsed}<span class="truncate">{$t(sp.labelKey)}</span>{/if}
           </button>
         </li>
       {/each}
@@ -136,8 +154,8 @@
                 <button
                   type="button"
                   class="shrink-0 rounded p-1 opacity-60 transition hover:opacity-100 {focusRing}"
-                  title="Close {sessionLabel(s)}"
-                  aria-label="Close {sessionLabel(s)}"
+                  title="{$t('sidebar.close')} {sessionLabel(s)}"
+                  aria-label="{$t('sidebar.close')} {sessionLabel(s)}"
                   onclick={() => closeSession(s.id)}
                 >
                   <Icon name="close" size={14} />
@@ -155,14 +173,30 @@
       ? 'flex flex-col items-center gap-1'
       : 'flex items-center gap-1'}"
   >
-    <Button variant="icon" title="Command palette (⌘K)" onclick={() => palette.open()}>
+    <Button variant="icon" title="{$t('sidebar.palette')} (⌘K)" onclick={() => palette.open()}>
       <Icon name="command" />
     </Button>
     <ThemeToggle />
+    <!-- AI assistant rail: the same toggle as the Ctrl+Shift+A chord in AppShell.
+         It applies only to the active terminal tab (the assistant types into that
+         shell), so it is a no-op-with-hint otherwise. Icon-only so it survives a
+         collapsed sidebar, and it takes the accent highlight while the rail is open. -->
+    <button
+      type="button"
+      class="grid h-9 w-9 place-items-center rounded-full transition {focusRing} {$agentOpen
+        ? 'bg-accent text-accent-fg'
+        : 'text-muted hover:bg-surface-inset hover:text-fg'}"
+      title="{$t('sidebar.assistant')} ({agentChordLabel})"
+      aria-label={$t('sidebar.assistant')}
+      aria-pressed={$agentOpen}
+      onclick={toggleAssistant}
+    >
+      <Icon name="sparkles" />
+    </button>
     <!-- Support/about overlay: free + open-source note and the two ways to help.
          Opens a modal, not a screen, so it holds no highlight and never becomes the
          active entity (§2). Sits left of the gear, icon-only so it survives collapse. -->
-    <Button variant="icon" title="Support OmnySSH" onclick={() => support.open()}>
+    <Button variant="icon" title={$t('sidebar.support')} onclick={() => support.open()}>
       <Icon name="telegram" />
     </Button>
     <!-- Settings is a selector-like screen; the gear holds the active highlight like
@@ -173,8 +207,8 @@
       'settings'
         ? 'bg-accent text-accent-fg'
         : 'text-muted hover:bg-surface-inset hover:text-fg'}"
-      title="Settings"
-      aria-label="Settings"
+      title={$t('sidebar.settings')}
+      aria-label={$t('sidebar.settings')}
       aria-current={$activeEntity.kind === 'settings' ? 'page' : undefined}
       onclick={() => activeEntity.selectSettings()}
     >

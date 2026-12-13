@@ -457,6 +457,96 @@ async saveUpdateConfig(config: UpdateConfigDto) : Promise<Result<null, CommandEr
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * Read the assistant settings. The key comes back masked, or empty.
+ */
+async agentConfigGet() : Promise<Result<AiConfigDto, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("agent_config_get") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Save the assistant settings. An omitted `apiKey` keeps the stored key; an empty
+ * one clears it. Validation only applies while the assistant is enabled, so the
+ * user can save a half-filled form and finish it later.
+ */
+async agentConfigSave(input: AiConfigInputDto) : Promise<Result<AiConfigDto, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("agent_config_save", { input }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Send one tiny completion to prove the endpoint, model and key work together.
+ */
+async agentTestConnection() : Promise<Result<string, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("agent_test_connection") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Start a turn for `session_id`. Returns the run id the frontend uses to cancel.
+ */
+async agentSend(sessionId: number, text: string) : Promise<Result<number, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("agent_send", { sessionId, text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Stop a run: the turn future is dropped, any pending confirmation is released.
+ */
+async agentCancel(runId: number) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("agent_cancel", { runId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Answer a pending confirmation: `allow_once`, `allow_host` or `deny`.
+ */
+async agentApprove(callId: string, decision: string) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("agent_approve", { callId, decision }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The conversation so far for a tab, for a panel that reloaded.
+ */
+async agentHistory(sessionId: number) : Promise<Result<AgentMessageDto[], CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("agent_history", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Forget the conversation for a tab (a fresh start, not a new connection).
+ */
+async agentReset(sessionId: number) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("agent_reset", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -464,6 +554,11 @@ async saveUpdateConfig(config: UpdateConfigDto) : Promise<Result<null, CommandEr
 
 
 export const events = __makeEvents__<{
+agentDelta: AgentDelta,
+agentDone: AgentDone,
+agentError: AgentError,
+agentToolCall: AgentToolCall,
+agentToolResult: AgentToolResult,
 error: Error,
 filePreview: FilePreview,
 hostStatusChanged: HostStatusChanged,
@@ -487,6 +582,11 @@ transferProgress: TransferProgress,
 tunnelStatusChanged: TunnelStatusChanged,
 updateAvailable: UpdateAvailable
 }>({
+agentDelta: "agent-delta",
+agentDone: "agent-done",
+agentError: "agent-error",
+agentToolCall: "agent-tool-call",
+agentToolResult: "agent-tool-result",
 error: "error",
 filePreview: "file-preview",
 hostStatusChanged: "host-status-changed",
@@ -517,6 +617,55 @@ updateAvailable: "update-available"
 
 /** user-defined types **/
 
+/**
+ * A chunk of the agent's prose for one turn. `runId` ties it to the `agent_send`
+ * that started it (one run per terminal tab at a time).
+ */
+export type AgentDelta = { runId: number; sessionId: number; text: string }
+/**
+ * The turn finished normally. `totalTokens` is what the provider reported, when it
+ * reported anything.
+ */
+export type AgentDone = { runId: number; sessionId: number; totalTokens: number | null }
+/**
+ * A turn failed or was cancelled. The run is over; the tab may ask again.
+ */
+export type AgentError = { runId: number; sessionId: number; message: string }
+/**
+ * One line of the conversation, as the panel renders it. Tool calls and their
+ * results are already folded into the stream the model saw; the panel mainly needs
+ * the user/assistant prose, plus tool names for the collapsed "tools used" rows.
+ */
+export type AgentMessageDto = { 
+/**
+ * `user`, `assistant` or `tool`.
+ */
+role: string; content: string; toolName?: string | null }
+/**
+ * The agent wants to (or already did) run a tool. `needsApproval` tells the panel
+ * to render confirmation buttons; `blocked` carries the policy's refusal reason
+ * when the command may not run at all.
+ */
+export type AgentToolCall = { runId: number; sessionId: number; callId: string; tool: string; command: string | null; needsApproval: boolean; blocked: string | null }
+/**
+ * A tool finished. `denied` is true when the user refused it, so the panel does
+ * not paint it as a failure of the command itself.
+ */
+export type AgentToolResult = { runId: number; sessionId: number; callId: string; ok: boolean; output: string; exitCode: number | null; denied: boolean }
+/**
+ * The AI settings as the frontend sees them. The API key itself never crosses the
+ * boundary back out: only `hasKey` and a masked tail (`sk-a…wxyz`).
+ */
+export type AiConfigDto = { enabled: boolean; baseUrl: string; model: string; hasKey: boolean; maskedKey: string; temperature: number; maxTokens: number; contextLimit: number; reasoningEffort: ReasoningEffortDto; maxToolRounds: number; commandTimeoutSecs: number; approval: ApprovalModeDto; systemExtra: string }
+/**
+ * What the settings screen sends back. `api_key: None` keeps the stored key;
+ * `Some("")` clears it; `Some(key)` replaces it.
+ */
+export type AiConfigInputDto = { enabled: boolean; baseUrl: string; model: string; apiKey: string | null; temperature: number; maxTokens: number; contextLimit: number; reasoningEffort: ReasoningEffortDto; maxToolRounds: number; commandTimeoutSecs: number; approval: ApprovalModeDto; systemExtra: string }
+/**
+ * How much the agent may do without asking, wire-side.
+ */
+export type ApprovalModeDto = "readOnly" | "ask" | "auto"
 export type CommandError = { message: string }
 /**
  * Live connection state for a host (tech-gui.md §4.1). Internally tagged so the
@@ -630,6 +779,10 @@ export type PasswordRequired = { requestId: number; hostName: string; login: str
  * A single process in the "top processes" panel (tech-gui.md §4.1).
  */
 export type ProcessDto = { name: string; cpuPercent: number; memPercent: number }
+/**
+ * Reasoning intensity, wire-side.
+ */
+export type ReasoningEffortDto = "off" | "low" | "medium" | "high"
 /**
  * A service detected on a host with its quick-scan metrics (tech-gui.md §4.1).
  */

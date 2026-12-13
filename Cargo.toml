@@ -28,3 +28,13 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+# --- Workaround for MSVC cl D8050 on this machine ---
+# ring's C code is compiled with /Z7 (debug info) by cc-rs in the dev profile.
+# This MSVC toolset fails cl.exe with:
+#   cl : Command line error D8050: cannot execute 'c1.dll':
+#        failed to put the command line into the debug record
+# when cl is spawned by a cargo build script that has debug info enabled.
+# Disable debug info for the ring dependency only; the rest of the dev build
+# keeps its normal debug info.
+[profile.dev.package.ring]
+debug = 0

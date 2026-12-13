@@ -4,6 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use omnyssh_core::ai::config::{AiConfig, ReasoningEffort};
+use omnyssh_core::ai::message::{ChatMessage as AiChatMessage, Role as AiRole};
+use omnyssh_core::ai::policy::ApprovalMode as AiApprovalMode;
 use omnyssh_core::config::app_config::UpdateConfig;
 use omnyssh_core::config::snippets::{Snippet, SnippetScope};
 use omnyssh_core::event::{
@@ -605,6 +608,187 @@ impl From<KeySetupStep> for KeySetupStepDto {
             index: step as u8,
             total: KeySetupStep::all_steps().len() as u8,
             description: step.description().to_string(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agent panel (AI chat over the bound terminal)
+// ---------------------------------------------------------------------------
+
+/// How much the agent may do without asking, wire-side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalModeDto {
+    ReadOnly,
+    Ask,
+    Auto,
+}
+
+impl From<AiApprovalMode> for ApprovalModeDto {
+    fn from(mode: AiApprovalMode) -> Self {
+        match mode {
+            AiApprovalMode::ReadOnly => Self::ReadOnly,
+            AiApprovalMode::Ask => Self::Ask,
+            AiApprovalMode::Auto => Self::Auto,
+        }
+    }
+}
+
+impl From<ApprovalModeDto> for AiApprovalMode {
+    fn from(mode: ApprovalModeDto) -> Self {
+        match mode {
+            ApprovalModeDto::ReadOnly => Self::ReadOnly,
+            ApprovalModeDto::Ask => Self::Ask,
+            ApprovalModeDto::Auto => Self::Auto,
+        }
+    }
+}
+
+/// Reasoning intensity, wire-side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffortDto {
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl From<ReasoningEffort> for ReasoningEffortDto {
+    fn from(effort: ReasoningEffort) -> Self {
+        match effort {
+            ReasoningEffort::Off => Self::Off,
+            ReasoningEffort::Low => Self::Low,
+            ReasoningEffort::Medium => Self::Medium,
+            ReasoningEffort::High => Self::High,
+        }
+    }
+}
+
+impl From<ReasoningEffortDto> for ReasoningEffort {
+    fn from(dto: ReasoningEffortDto) -> Self {
+        match dto {
+            ReasoningEffortDto::Off => ReasoningEffort::Off,
+            ReasoningEffortDto::Low => ReasoningEffort::Low,
+            ReasoningEffortDto::Medium => ReasoningEffort::Medium,
+            ReasoningEffortDto::High => ReasoningEffort::High,
+        }
+    }
+}
+
+/// The AI settings as the frontend sees them. The API key itself never crosses the
+/// boundary back out: only `hasKey` and a masked tail (`sk-a…wxyz`).
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConfigDto {
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    pub has_key: bool,
+    pub masked_key: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub context_limit: u32,
+    pub reasoning_effort: ReasoningEffortDto,
+    pub max_tool_rounds: u32,
+    pub command_timeout_secs: u64,
+    pub approval: ApprovalModeDto,
+    pub system_extra: String,
+}
+
+impl From<&AiConfig> for AiConfigDto {
+    fn from(cfg: &AiConfig) -> Self {
+        Self {
+            enabled: cfg.enabled,
+            base_url: cfg.base_url.clone(),
+            model: cfg.model.clone(),
+            has_key: cfg.has_key(),
+            masked_key: cfg.masked_key(),
+            temperature: cfg.temperature,
+            max_tokens: cfg.max_tokens,
+            context_limit: cfg.context_limit,
+            reasoning_effort: cfg.reasoning_effort.into(),
+            max_tool_rounds: cfg.max_tool_rounds,
+            command_timeout_secs: cfg.command_timeout_secs,
+            approval: cfg.approval.into(),
+            system_extra: cfg.system_extra.clone(),
+        }
+    }
+}
+
+/// What the settings screen sends back. `api_key: None` keeps the stored key;
+/// `Some("")` clears it; `Some(key)` replaces it.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConfigInputDto {
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub context_limit: u32,
+    pub reasoning_effort: ReasoningEffortDto,
+    pub max_tool_rounds: u32,
+    pub command_timeout_secs: u64,
+    pub approval: ApprovalModeDto,
+    pub system_extra: String,
+}
+
+impl AiConfigInputDto {
+    /// Apply the edit to a loaded config without touching the stored key unless the
+    /// caller actually sent one.
+    pub fn apply_to(self, mut cfg: AiConfig) -> AiConfig {
+        cfg.enabled = self.enabled;
+        cfg.base_url = self.base_url.trim().to_string();
+        cfg.model = self.model.trim().to_string();
+        if let Some(key) = self.api_key {
+            let key = key.trim().to_string();
+            if !key.is_empty() {
+                cfg.api_key = key;
+            } else {
+                cfg.api_key.clear();
+            }
+        }
+        cfg.temperature = self.temperature;
+        cfg.max_tokens = self.max_tokens;
+        cfg.context_limit = self.context_limit;
+        cfg.reasoning_effort = self.reasoning_effort.into();
+        cfg.max_tool_rounds = self.max_tool_rounds;
+        cfg.command_timeout_secs = self.command_timeout_secs;
+        cfg.approval = self.approval.into();
+        cfg.system_extra = self.system_extra;
+        cfg
+    }
+}
+
+/// One line of the conversation, as the panel renders it. Tool calls and their
+/// results are already folded into the stream the model saw; the panel mainly needs
+/// the user/assistant prose, plus tool names for the collapsed "tools used" rows.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMessageDto {
+    /// `user`, `assistant` or `tool`.
+    pub role: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+}
+
+impl From<&AiChatMessage> for AgentMessageDto {
+    fn from(message: &AiChatMessage) -> Self {
+        let role = match message.role {
+            AiRole::User => "user",
+            AiRole::Assistant => "assistant",
+            AiRole::Tool => "tool",
+            AiRole::System => "system",
+        }
+        .to_string();
+        Self {
+            role,
+            content: message.content.clone().unwrap_or_default(),
+            tool_name: message.name.clone(),
         }
     }
 }

@@ -26,7 +26,12 @@ import {
   applyTransferProgress,
   applyTunnelStatusChanged,
   applyKeyPassphraseRequired,
-  applyPasswordRequired
+  applyPasswordRequired,
+  applyAgentDelta,
+  applyAgentToolCall,
+  applyAgentToolResult,
+  applyAgentDone,
+  applyAgentError
 } from './router';
 
 export async function startEventBridge(): Promise<() => void> {
@@ -57,6 +62,11 @@ export async function startEventBridge(): Promise<() => void> {
     offs.push(await events.updateAvailable.listen((e) => applyUpdateAvailable(e.payload)));
     offs.push(await events.keyPassphraseRequired.listen((e) => applyKeyPassphraseRequired(e.payload)));
     offs.push(await events.passwordRequired.listen((e) => applyPasswordRequired(e.payload)));
+    offs.push(await events.agentDelta.listen((e) => applyAgentDelta(e.payload)));
+    offs.push(await events.agentToolCall.listen((e) => applyAgentToolCall(e.payload)));
+    offs.push(await events.agentToolResult.listen((e) => applyAgentToolResult(e.payload)));
+    offs.push(await events.agentDone.listen((e) => applyAgentDone(e.payload)));
+    offs.push(await events.agentError.listen((e) => applyAgentError(e.payload)));
     offs.push(await events.error.listen((e) => applyError(e.payload.message)));
   } catch (err) {
     offs.forEach((off) => off());

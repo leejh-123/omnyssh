@@ -212,3 +212,61 @@ pub struct PasswordRequired {
 pub struct Error {
     pub message: String,
 }
+
+/// A chunk of the agent's prose for one turn. `runId` ties it to the `agent_send`
+/// that started it (one run per terminal tab at a time).
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDelta {
+    pub run_id: u64,
+    pub session_id: u64,
+    pub text: String,
+}
+
+/// The agent wants to (or already did) run a tool. `needsApproval` tells the panel
+/// to render confirmation buttons; `blocked` carries the policy's refusal reason
+/// when the command may not run at all.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolCall {
+    pub run_id: u64,
+    pub session_id: u64,
+    pub call_id: String,
+    pub tool: String,
+    pub command: Option<String>,
+    pub needs_approval: bool,
+    pub blocked: Option<String>,
+}
+
+/// A tool finished. `denied` is true when the user refused it, so the panel does
+/// not paint it as a failure of the command itself.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolResult {
+    pub run_id: u64,
+    pub session_id: u64,
+    pub call_id: String,
+    pub ok: bool,
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub denied: bool,
+}
+
+/// The turn finished normally. `totalTokens` is what the provider reported, when it
+/// reported anything.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDone {
+    pub run_id: u64,
+    pub session_id: u64,
+    pub total_tokens: Option<u64>,
+}
+
+/// A turn failed or was cancelled. The run is over; the tab may ask again.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentError {
+    pub run_id: u64,
+    pub session_id: u64,
+    pub message: String,
+}

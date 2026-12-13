@@ -4,6 +4,9 @@
 import type { Channel } from '@tauri-apps/api/core';
 import { commands } from '$lib/bindings';
 import type {
+  AgentMessageDto,
+  AiConfigDto,
+  AiConfigInputDto,
   FileEntryDto,
   HostDto,
   HostInputDto,
@@ -263,5 +266,59 @@ export async function unlockIdentity(keyPath: string, passphrase: string): Promi
 /** Answer a login's password prompt; `null` cancels the login. */
 export async function answerPassword(requestId: number, password: string | null): Promise<void> {
   const res = await commands.answerPassword(requestId, password);
+  if (res.status === 'error') throw new Error(res.error.message);
+}
+
+// ---------------------------------------------------------------------------
+// Assistant
+// ---------------------------------------------------------------------------
+
+/** Read the assistant settings (the key comes back masked or empty). */
+export async function agentConfigGet(): Promise<AiConfigDto> {
+  const res = await commands.agentConfigGet();
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+/** Save the assistant settings; omit `apiKey` to keep the stored key. */
+export async function agentConfigSave(input: AiConfigInputDto): Promise<AiConfigDto> {
+  const res = await commands.agentConfigSave(input);
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+/** Send one tiny completion to prove the endpoint/key work. */
+export async function agentTestConnection(): Promise<string> {
+  const res = await commands.agentTestConnection();
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+/** Start a turn; returns the run id used by {@link agentCancel}. */
+export async function agentSend(sessionId: number, text: string): Promise<number> {
+  const res = await commands.agentSend(sessionId, text);
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+export async function agentCancel(runId: number): Promise<void> {
+  const res = await commands.agentCancel(runId);
+  if (res.status === 'error') throw new Error(res.error.message);
+}
+
+/** Answer a confirmation card: `allow_once`, `allow_host` or `deny`. */
+export async function agentApprove(callId: string, decision: string): Promise<void> {
+  const res = await commands.agentApprove(callId, decision);
+  if (res.status === 'error') throw new Error(res.error.message);
+}
+
+export async function agentHistory(sessionId: number): Promise<AgentMessageDto[]> {
+  const res = await commands.agentHistory(sessionId);
+  if (res.status === 'error') throw new Error(res.error.message);
+  return res.data;
+}
+
+export async function agentReset(sessionId: number): Promise<void> {
+  const res = await commands.agentReset(sessionId);
   if (res.status === 'error') throw new Error(res.error.message);
 }

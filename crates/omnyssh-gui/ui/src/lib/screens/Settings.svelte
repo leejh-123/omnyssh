@@ -4,7 +4,7 @@
   // and the update preferences (`check_on_startup`) + a manual update check. Update prefs
   // persist to the shared config via `save_update_config`; the rest are frontend prefs.
   import { onMount } from 'svelte';
-  import type { UpdateConfigDto } from '$lib/bindings';
+  import type { AiConfigDto, AiConfigInputDto, UpdateConfigDto } from '$lib/bindings';
   import { Surface, Icon } from '$lib/theme';
   import { theme } from '$lib/stores/theme';
   import { streamerMode } from '$lib/stores/streamer';
@@ -14,8 +14,16 @@
   import { isMac } from '$lib/platform';
   import { offerUpdate } from '$lib/stores/update';
   import { lastError } from '$lib/stores/notifications';
-  import { checkUpdate, loadUpdateConfig, saveUpdateConfig } from '$lib/ipc/commands';
+  import {
+    agentConfigGet,
+    agentConfigSave,
+    agentTestConnection,
+    checkUpdate,
+    loadUpdateConfig,
+    saveUpdateConfig
+  } from '$lib/ipc/commands';
   import { installedVersion } from '$lib/ipc/appInfo';
+  import { locale, LOCALE_NAMES, t, type Locale, type TKey } from '$lib/i18n';
 
   const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
   const formatInterval = (secs: number): string => (secs < 60 ? `${secs}s` : `${secs / 60}m`);
@@ -30,11 +38,90 @@
     | { kind: 'error'; message: string };
   let check = $state<CheckState>({ kind: 'idle' });
 
+  // Assistant settings. `aiKey` holds a newly typed key only; an empty field means
+  // "keep the stored one", which is why the stored key is shown masked and never
+  // round-trips. Every save is a full replace except the key.
+  let ai = $state<AiConfigDto | null>(null);
+  let aiKey = $state('');
+  let aiBusy = $state(false);
+  let aiStatus = $state<string | null>(null);
+  let aiError = $state<string | null>(null);
+
+  const localeOptions = (Object.keys(LOCALE_NAMES) as Locale[]).map((value) => ({ value, label: LOCALE_NAMES[value] }));
+
+  const approvalOptions: { value: AiConfigDto['approval']; labelKey: TKey }[] = [
+    { value: 'readOnly', labelKey: 'agent.mode.readOnly' },
+    { value: 'ask', labelKey: 'agent.mode.ask' },
+    { value: 'auto', labelKey: 'agent.mode.auto' }
+  ];
+
+  const reasoningOptions: { value: AiConfigDto['reasoningEffort']; labelKey: TKey }[] = [
+    { value: 'off', labelKey: 'settings.reasoning.off' },
+    { value: 'low', labelKey: 'settings.reasoning.low' },
+    { value: 'medium', labelKey: 'settings.reasoning.medium' },
+    { value: 'high', labelKey: 'settings.reasoning.high' }
+  ];
+
+  function aiInput(patch: Partial<AiConfigInputDto> = {}): AiConfigInputDto | null {
+    if (!ai) return null;
+    return {
+      enabled: ai.enabled,
+      baseUrl: ai.baseUrl,
+      model: ai.model,
+      apiKey: aiKey.trim() ? aiKey.trim() : null,
+      temperature: ai.temperature,
+      maxTokens: ai.maxTokens,
+      contextLimit: ai.contextLimit,
+      reasoningEffort: ai.reasoningEffort,
+      maxToolRounds: ai.maxToolRounds,
+      commandTimeoutSecs: ai.commandTimeoutSecs,
+      approval: ai.approval,
+      systemExtra: ai.systemExtra,
+      ...patch
+    };
+  }
+
+  async function saveAi(patch: Partial<AiConfigInputDto> = {}): Promise<void> {
+    const input = aiInput(patch);
+    if (!input) return;
+    aiBusy = true;
+    aiError = null;
+    aiStatus = null;
+    try {
+      ai = await agentConfigSave(input);
+      aiKey = '';
+      aiStatus = 'Saved.';
+    } catch (e) {
+      aiError = message(e);
+    } finally {
+      aiBusy = false;
+    }
+  }
+
+  async function testAi(): Promise<void> {
+    aiBusy = true;
+    aiError = null;
+    aiStatus = null;
+    try {
+      const reply = await agentTestConnection();
+      aiStatus = reply ? `Model replied: ${reply}` : 'Connected.';
+    } catch (e) {
+      aiError = message(e);
+    } finally {
+      aiBusy = false;
+    }
+  }
+
   onMount(async () => {
     // Not awaited, so the update prefs never wait on it; a failed read leaves the row out.
     installedVersion().then((v) => (version = v), () => {});
     try {
       updateConfig = await loadUpdateConfig();
+    } catch (e) {
+      lastError.set(message(e));
+    }
+    try {
+      ai = await agentConfigGet();
     } catch (e) {
       lastError.set(message(e));
     }
@@ -82,16 +169,16 @@
 </script>
 
 <section class="mx-auto min-h-full max-w-2xl p-6">
-  <h1 class="mb-5 text-lg font-semibold tracking-tight">Settings</h1>
+  <h1 class="mb-5 text-lg font-semibold tracking-tight">{$t('settings.title')}</h1>
 
   <div class="space-y-4">
     <!-- Appearance -->
     <Surface class="p-5">
-      <h2 class="mb-3 text-sm font-semibold">Appearance</h2>
+      <h2 class="mb-3 text-sm font-semibold">{$t('settings.appearance')}</h2>
       <div class="flex items-center justify-between gap-4">
         <div>
-          <p class="text-sm">Theme</p>
-          <p class="text-xs text-muted">Mirrors the sidebar toggle.</p>
+          <p class="text-sm">{$t('settings.theme')}</p>
+          <p class="text-xs text-muted">{$t('settings.themeDesc')}</p>
         </div>
         <div class="flex gap-1 rounded-xl bg-surface-inset p-1">
           <button
@@ -100,7 +187,7 @@
             aria-pressed={$theme === 'light'}
             onclick={() => theme.set('light')}
           >
-            <span class="flex items-center gap-1.5"><Icon name="sun" size={14} /> Light</span>
+            <span class="flex items-center gap-1.5"><Icon name="sun" size={14} /> {$t('theme.light')}</span>
           </button>
           <button
             type="button"
@@ -108,20 +195,38 @@
             aria-pressed={$theme === 'dark'}
             onclick={() => theme.set('dark')}
           >
-            <span class="flex items-center gap-1.5"><Icon name="moon" size={14} /> Dark</span>
+            <span class="flex items-center gap-1.5"><Icon name="moon" size={14} /> {$t('theme.dark')}</span>
           </button>
+        </div>
+      </div>
+      <div class="mt-4 flex items-center justify-between gap-4 border-t border-default pt-4">
+        <div>
+          <p class="text-sm">{$t('settings.language')}</p>
+          <p class="text-xs text-muted">{$t('settings.languageDesc')}</p>
+        </div>
+        <div class="flex gap-1 rounded-xl bg-surface-inset p-1">
+          {#each localeOptions as option (option.value)}
+            <button
+              type="button"
+              class="{seg} {segState($locale === option.value)}"
+              aria-pressed={$locale === option.value}
+              onclick={() => locale.set(option.value)}
+            >
+              {option.label}
+            </button>
+          {/each}
         </div>
       </div>
     </Surface>
 
     <!-- Privacy -->
     <Surface class="p-5">
-      <h2 class="mb-3 text-sm font-semibold">Privacy</h2>
+      <h2 class="mb-3 text-sm font-semibold">{$t('settings.privacy')}</h2>
       <div class="flex items-center justify-between gap-4">
         <div class="min-w-0">
-          <p class="text-sm">Streamer mode</p>
+          <p class="text-sm">{$t('settings.streamer')}</p>
           <p class="text-xs text-muted">
-            Mask host addresses with realistic fakes, so real IPs stay off-screen while recording.
+            {$t('settings.streamerDesc')}
           </p>
         </div>
         <button
@@ -145,11 +250,11 @@
 
     <!-- Dashboard -->
     <Surface class="p-5">
-      <h2 class="mb-3 text-sm font-semibold">Dashboard</h2>
+      <h2 class="mb-3 text-sm font-semibold">{$t('settings.dashboard')}</h2>
       <div class="flex items-center justify-between gap-4">
         <div>
-          <p class="text-sm">Auto-refresh interval</p>
-          <p class="text-xs text-muted">How often the dashboard forces a metric refresh.</p>
+          <p class="text-sm">{$t('settings.refresh')}</p>
+          <p class="text-xs text-muted">{$t('settings.refreshDesc')}</p>
         </div>
         <div class="flex flex-wrap justify-end gap-1 rounded-xl bg-surface-inset p-1">
           {#each REFRESH_OPTIONS as secs (secs)}
@@ -169,21 +274,21 @@
     <!-- Window: the tray keeps sessions and tunnels up with no window on screen. macOS
          has no minimize event to act on, and keeps minimized windows in the Dock. -->
     <Surface class="p-5">
-      <h2 class="mb-3 text-sm font-semibold">Window</h2>
+      <h2 class="mb-3 text-sm font-semibold">{$t('settings.window')}</h2>
       <div class="space-y-4">
         {#if !isMac}
           {@render traySwitch(
-            'Minimize to tray',
+            $t('tray.minimize'),
             $traySupport.available && !$traySupport.minimize
-              ? 'Not on Wayland, which never tells an app its window was minimized.'
-              : 'Minimizing hides the window; the tray icon brings it back.',
+              ? $t('tray.minimizeUnsupported')
+              : $t('tray.minimizeDesc'),
             $trayBehavior.minimizeToTray && $traySupport.minimize,
             $traySupport.minimize,
             () => trayBehavior.update({ minimizeToTray: !$trayBehavior.minimizeToTray })
           )}
         {/if}
         {@render traySwitch(
-          isMac ? 'Close to the menu bar' : 'Close to tray',
+          isMac ? $t('tray.closeMac') : $t('tray.close'),
           'Closing the window keeps OmnySSH running — terminals, transfers and tunnels stay connected. Quit from the icon.',
           $trayBehavior.closeToTray && $traySupport.available,
           $traySupport.available,
@@ -191,18 +296,18 @@
         )}
         {#if !$traySupport.available}
           <p class="text-xs text-status-warn">
-            This desktop has no system tray, so the window closes and minimizes as usual.
+            {$t('tray.unavailable')}
           </p>
         {:else if $trayBehavior.minimizeToTray || $trayBehavior.closeToTray}
           <!-- Some desktops keep tray icons out of sight (GNOME without the AppIndicator
                extension, an overflow menu); a second launch always finds the window. -->
           <p class="text-xs text-muted">
-            No icon in sight? Opening OmnySSH again brings the window back.
+            {$t('tray.hidden')}
           </p>
         {/if}
         {@render traySwitch(
-          'Ask before quitting',
-          'When terminals, transfers, tunnels or snippet runs are still open.',
+          $t('tray.askQuit'),
+          $t('tray.askQuitDesc'),
           $confirmQuit,
           true,
           () => confirmQuit.toggle()
@@ -212,12 +317,12 @@
 
     <!-- Updates -->
     <Surface class="p-5">
-      <h2 class="mb-3 text-sm font-semibold">Updates</h2>
+      <h2 class="mb-3 text-sm font-semibold">{$t('settings.updates')}</h2>
       <div class="space-y-4">
         <div class="flex items-center justify-between gap-4">
           <div>
-            <p class="text-sm">Check for updates on startup</p>
-            <p class="text-xs text-muted">Look for a newer release when the app launches.</p>
+            <p class="text-sm">{$t('settings.checkOnStartup')}</p>
+            <p class="text-xs text-muted">{$t('settings.checkOnStartupDesc')}</p>
           </div>
           <button
             type="button"
@@ -240,13 +345,13 @@
 
         <div class="flex items-center justify-between gap-4 border-t border-default pt-4">
           <div class="min-w-0">
-            <p class="text-sm">Manual check</p>
+            <p class="text-sm">{$t('settings.manualCheck')}</p>
             <p class="text-xs text-muted">
               {#if check.kind === 'checking'}Checking…
               {:else if check.kind === 'upToDate'}You're on the latest version.
               {:else if check.kind === 'available'}Version {check.version} is available.
               {:else if check.kind === 'error'}{check.message}
-              {:else}Check GitHub for a newer release.
+              {:else}{$t('settings.manualCheckDesc')}
               {/if}
             </p>
           </div>
@@ -257,18 +362,202 @@
             onclick={checkNow}
           >
             <Icon name="refresh" size={14} />
-            Check now
+            {$t('updates.checkNow')}
           </button>
         </div>
       </div>
     </Surface>
 
+    <!-- Assistant: an OpenAI-compatible endpoint and an in-app key. The key never
+         comes back to this screen — only its mask — so the field stays empty unless
+         the user is replacing it. -->
+    <Surface class="p-5">
+      <h2 class="mb-3 text-sm font-semibold">{$t('settings.assistant')}</h2>
+      {#if ai}
+        <div class="space-y-4">
+          <div class="flex items-center justify-between gap-4">
+            <div class="min-w-0">
+              <p class="text-sm">{$t('settings.enableAssistant')}</p>
+              <p class="text-xs text-muted">
+                {$t('settings.enableAssistantDesc')}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={ai.enabled}
+              aria-label="Enable the assistant"
+              class="relative h-6 w-11 shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus {ai.enabled
+                ? 'bg-accent'
+                : 'bg-surface-inset'}"
+              onclick={() => {
+                if (ai) void saveAi({ enabled: !ai.enabled });
+              }}
+            >
+              <span
+                class="absolute top-0.5 h-5 w-5 rounded-full bg-surface shadow-soft transition-[left] {ai.enabled
+                  ? 'left-[1.375rem]'
+                  : 'left-0.5'}"
+              ></span>
+            </button>
+          </div>
+
+          <div class="grid gap-3 border-t border-default pt-4 sm:grid-cols-2">
+            <label class="block">
+              <span class="mb-1 block text-xs text-muted">{$t('settings.endpoint')}</span>
+              <input
+                class="w-full rounded-lg bg-surface-inset px-3 py-2 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                bind:value={ai.baseUrl}
+                spellcheck="false"
+                placeholder="https://api.deepseek.com/v1"
+              />
+            </label>
+            <label class="block">
+              <span class="mb-1 block text-xs text-muted">{$t('settings.model')}</span>
+              <input
+                class="w-full rounded-lg bg-surface-inset px-3 py-2 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                bind:value={ai.model}
+                spellcheck="false"
+                placeholder="deepseek-chat"
+              />
+            </label>
+          </div>
+
+          <label class="block">
+            <span class="mb-1 block text-xs text-muted">
+              {$t('settings.apiKey')}
+
+              {#if ai.hasKey}
+                ({$t('settings.apiKeySaved')}: {ai.maskedKey})
+              {:else}
+                ({$t('settings.apiKeyNotSet')})
+              {/if}
+            </span>
+            <input
+              class="w-full rounded-lg bg-surface-inset px-3 py-2 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+              type="password"
+              bind:value={aiKey}
+              autocomplete="off"
+              spellcheck="false"
+              placeholder={ai.hasKey ? $t('settings.apiKeyKeep') : 'sk-...'}
+            />
+            <span class="mt-1 block text-[11px] text-muted">{$t('settings.apiKeyHint')}</span>
+          </label>
+
+          <div class="flex items-center justify-between gap-4 border-t border-default pt-4">
+            <div class="min-w-0">
+              <p class="text-sm">{$t('settings.approval')}</p>
+              <p class="text-xs text-muted">
+                {$t('settings.approvalDesc')}
+              </p>
+            </div>
+            <div class="flex shrink-0 gap-1 rounded-xl bg-surface-inset p-1">
+              {#each approvalOptions as option (option.value)}
+                <button
+                  type="button"
+                  class="{seg} {segState(ai.approval === option.value)}"
+                  onclick={() => saveAi({ approval: option.value })}
+                >
+                  {$t(option.labelKey)}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="grid gap-3 border-t border-default pt-4 sm:grid-cols-2">
+            <label class="block">
+              <span class="mb-1 block text-xs text-muted">{$t('settings.rounds')}</span>
+              <input
+                type="number"
+                min="1"
+                max="32"
+                class="w-full rounded-lg bg-surface-inset px-3 py-2 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                bind:value={ai.maxToolRounds}
+              />
+            </label>
+            <label class="block">
+              <span class="mb-1 block text-xs text-muted">{$t('settings.timeout')}</span>
+              <input
+                type="number"
+                min="5"
+                max="3600"
+                class="w-full rounded-lg bg-surface-inset px-3 py-2 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                bind:value={ai.commandTimeoutSecs}
+              />
+            </label>
+          </div>
+
+          <div class="grid gap-3 border-t border-default pt-4 sm:grid-cols-2">
+            <label class="block">
+              <span class="mb-1 block text-xs text-muted">{$t('settings.maxTokens')}</span>
+              <input
+                type="number"
+                min="0"
+                max="200000"
+                class="w-full rounded-lg bg-surface-inset px-3 py-2 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                bind:value={ai.maxTokens}
+              />
+              <span class="mt-1 block text-[11px] text-muted">{$t('settings.maxTokensDesc')}</span>
+            </label>
+            <label class="block">
+              <span class="mb-1 block text-xs text-muted">{$t('settings.contextLimit')}</span>
+              <input
+                type="number"
+                min="0"
+                max="2000000"
+                class="w-full rounded-lg bg-surface-inset px-3 py-2 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                bind:value={ai.contextLimit}
+              />
+              <span class="mt-1 block text-[11px] text-muted">{$t('settings.contextLimitDesc')}</span>
+            </label>
+          </div>
+
+          <div class="flex items-center justify-between gap-4 border-t border-default pt-4">
+            <div class="min-w-0">
+              <p class="text-sm">{$t('settings.reasoning')}</p>
+              <p class="text-xs text-muted">{$t('settings.reasoningDesc')}</p>
+            </div>
+            <div class="flex shrink-0 gap-1 rounded-xl bg-surface-inset p-1">
+              {#each reasoningOptions as option (option.value)}
+                <button
+                  type="button"
+                  class="{seg} {segState(ai.reasoningEffort === option.value)}"
+                  onclick={() => saveAi({ reasoningEffort: option.value })}
+                >
+                  {$t(option.labelKey)}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2 border-t border-default pt-4">
+            <button
+              type="button"
+              class="rounded-full bg-accent px-4 py-1.5 text-sm text-accent-fg disabled:opacity-50"
+              disabled={aiBusy}
+              onclick={() => saveAi()}>{$t('settings.save')}</button
+            >
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-full border border-strong px-4 py-1.5 text-sm text-fg transition hover:bg-accent hover:text-accent-fg disabled:opacity-50"
+              disabled={aiBusy}
+              onclick={testAi}>{$t('settings.test')}</button
+            >
+            {#if aiStatus}<span class="text-xs text-muted">{aiStatus}</span>{/if}
+            {#if aiError}<span class="text-xs text-status-crit">{aiError}</span>{/if}
+          </div>
+        </div>
+      {:else}
+        <p class="text-xs text-muted">{$t('settings.loading')}</p>
+      {/if}
+    </Surface>
+
     <!-- About: selectable, so the version can be pasted into a bug report -->
     {#if version}
       <Surface class="p-5">
-        <h2 class="mb-3 text-sm font-semibold">About</h2>
+        <h2 class="mb-3 text-sm font-semibold">{$t('settings.about')}</h2>
         <div class="flex items-center justify-between gap-4">
-          <p class="text-sm">Version</p>
+          <p class="text-sm">{$t('settings.version')}</p>
           <p class="select-text text-sm tabular-nums text-muted">{version}</p>
         </div>
       </Surface>

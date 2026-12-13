@@ -16,6 +16,10 @@ mod menu;
 mod state;
 mod tray;
 
+use commands::agent::{
+    agent_approve, agent_cancel, agent_config_get, agent_config_save, agent_history, agent_reset,
+    agent_send, agent_test_connection,
+};
 use commands::auth::{answer_password, unlock_identity};
 use commands::hosts::{delete_host, list_hosts, refresh_metrics, reload_hosts, save_host};
 use commands::keysetup::start_key_setup;
@@ -129,7 +133,15 @@ fn specta_builder() -> Builder<tauri::Wry> {
             check_update,
             install_update,
             load_update_config,
-            save_update_config
+            save_update_config,
+            agent_config_get,
+            agent_config_save,
+            agent_test_connection,
+            agent_send,
+            agent_cancel,
+            agent_approve,
+            agent_history,
+            agent_reset
         ])
         .events(collect_events![
             events::HostsLoaded,
@@ -153,7 +165,12 @@ fn specta_builder() -> Builder<tauri::Wry> {
             events::UpdateAvailable,
             events::KeyPassphraseRequired,
             events::PasswordRequired,
-            events::Error
+            events::Error,
+            events::AgentDelta,
+            events::AgentToolCall,
+            events::AgentToolResult,
+            events::AgentDone,
+            events::AgentError
         ])
 }
 
@@ -234,7 +251,49 @@ fn exec_software_render_retry() -> std::io::Error {
     failure
 }
 
+#[cfg(target_os = "windows")]
+fn prepare_webview2_profile() {
+    use std::path::PathBuf;
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some() {
+        return;
+    }
+    let candidates = [
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("omnyssh").join("webview2")),
+        std::env::var_os("TEMP").map(|d| PathBuf::from(d).join("omnyssh-webview2")),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("webview2-data"))),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if std::fs::create_dir_all(&candidate).is_ok() {
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", candidate);
+            return;
+        }
+    }
+}
+
 fn main() {
+    struct StderrLogger;
+    impl log::Log for StderrLogger {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            eprintln!("[{} {}] {}", record.level(), record.target(), record.args());
+        }
+        fn flush(&self) {}
+    }
+    static LOGGER: StderrLogger = StderrLogger;
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Warn);
+
+    // WebView2 keeps a browser profile on disk. Its default under %LOCALAPPDATA%
+    // cannot be created on some Windows setups (CreateCoreWebView2Environment then
+    // fails with E_UNEXPECTED or ERROR_BUSY) and the window is never created at all,
+    // with no visible error. Point it at the first directory we can actually write.
+    #[cfg(target_os = "windows")]
+    prepare_webview2_profile();
+
     let builder = specta_builder();
 
     #[cfg(debug_assertions)]

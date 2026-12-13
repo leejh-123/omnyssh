@@ -15,6 +15,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::ssh::client::{Host, HostSource};
+use crate::utils::fsx::atomic_write;
 use crate::utils::platform;
 
 // ---------------------------------------------------------------------------
@@ -76,27 +77,10 @@ pub fn save_hosts(hosts: &[Host]) -> anyhow::Result<()> {
     let file = HostsFile { hosts: manual };
     let content = toml::to_string_pretty(&file).context("Failed to serialise hosts")?;
 
-    // Write to a temp file and rename for atomic replacement (avoids a corrupt
-    // hosts.toml if the process is interrupted mid-write).
-    let tmp_path = path.with_extension("toml.tmp");
-    std::fs::write(&tmp_path, content)
-        .with_context(|| format!("Failed to write {}", tmp_path.display()))?;
-    if let Err(e) = std::fs::rename(&tmp_path, &path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e).with_context(|| {
-            format!(
-                "Failed to rename {} to {}",
-                tmp_path.display(),
-                path.display()
-            )
-        });
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        let _ = std::fs::set_permissions(&path, perms);
-    }
+    // Atomic replace: a unique sibling temp file, fsynced, then renamed over the
+    // destination. Retries inside `atomic_write` absorb a transient AV/indexer lock
+    // that would otherwise surface as "Failed to write …tmp" on Windows.
+    atomic_write(&path, content.as_bytes())?;
 
     Ok(())
 }

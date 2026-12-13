@@ -20,6 +20,7 @@ russh-sftp = "2.0"
 
 # Serialization
 serde = { workspace = true }
+serde_json = "1"
 toml = { workspace = true }
 
 # Logging
@@ -45,7 +46,7 @@ glob = "0.3"
 vt100 = { package = "vt100-omnyssh", version = "0.15" }
 
 # Update checker — GitHub Releases query, archive extraction, self-replace
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 semver = "1"
 sha2 = "0.10"
 flate2 = "1"
